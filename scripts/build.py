@@ -903,8 +903,8 @@ TOW_CELL = 0.002  # 서울 견인 map cells (degrees, about 180 m × 220 m)
 # (scripts/static/seoul_pm_zones.csv, 사용 = Y). Each 500 m square (a quarter km²) gets a quarter of the target, minus the
 # zones already in it, filled in this order:
 #   1. 견인 hotspots with CAND_STRONG+ 견인 within CAND_R m
-#   2. 지하철·철도역 with no zone (in use or 후보) within CAND_ZONE_M
-#   3. weaker 견인 hotspots (CAND_MIN+ 견인 within CAND_R m)
+#   2. weaker 견인 hotspots (CAND_MIN+ 견인 within CAND_R m)
+#   3. 지하철·철도역 with no zone (in use or 후보) within CAND_ZONE_M
 #   4. 버스정류장 with no zone within CAND_ZONE_M
 # never within CAND_ZONE_M of a zone in use, at least CAND_SPACING m apart; a 후보 within CAND_ZONE_M of a zone that is
 # no longer used (사용 = N) is marked as a 재활성화 후보. Squares count only inside 1 km squares with CAND_MIN_CELL+
@@ -947,8 +947,8 @@ def tow_candidates(recs, zones, old_zones, stops, stations, inside=None):
     pool = []
     tfree = free(txy)
     for k in np.flatnonzero(tfree & (tn >= CAND_MIN)):
-        pool.append((1 if tn[k] >= CAND_STRONG else 3, -tn[k], txy[k, 0], txy[k, 1], "T", int(tn[k]), int(tnr[k]), tw[k][0], ""))
-    for kind, pts, pr in (("S", stations, 2), ("B", stops, 4)):
+        pool.append((1 if tn[k] >= CAND_STRONG else 2, -tn[k], txy[k, 0], txy[k, 1], "T", int(tn[k]), int(tnr[k]), tw[k][0], ""))
+    for kind, pts, pr in (("S", stations, 3), ("B", stops, 4)):
         if not pts:
             continue
         xy = P([p[0] for p in pts], [p[1] for p in pts]); f = free(xy)
