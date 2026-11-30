@@ -468,8 +468,14 @@ function renderCand() {
   note.innerHTML = on ? `<b>주차구역 후보 ${fmt(rows.length)}곳</b>: 견인 지점 ${fmt(by.T)} · 지하철·철도역 ${fmt(by.S)} · 버스정류장 ${fmt(by.B)}, 그중 재활성화 후보 ${fmt(nre)}곳. ` +
     `<b>균등 밀도</b>: 500m 칸(¼km²)마다 1km²당 ${qv}곳의 ¼을 목표로, 이미 있는 주차구역(사용 중 ${fmt(m.zones)}곳)을 먼저 세고 모자란 만큼만 채웁니다. 채우는 순서는 ① 반경 ${m.r}m 견인 ${m.strong}건 이상 지점 ② 견인 ${m.min}~${m.strong - 1}건 지점 ③ ${m.zone_m}m 안에 주차구역이 없는 지하철·철도역 ④ 주차구역 없는 버스정류장이고, 후보끼리는 ${m.spacing}m 이상, 사용 중 주차구역과는 ${m.zone_m}m 이상 떨어뜨립니다. ` +
     (m.stations || m.stops ? `주차구역 없는 역 가운데 후보 ${m.zone_m}m 안에 드는 곳 ${cov('S')}, 정류장 ${cov('B')} (밀도 상한 때문에 다 채우지 못한 곳이 남습니다). ` : '<b>역·정류장 자료가 아직 반영되지 않았습니다.</b> ') +
-    `미사용 주차구역(${fmt(m.old_zones)}곳) ${m.zone_m}m 안 후보는 재활성화 후보(굵은 파란 테두리)로 표시합니다. 위 기간 선택과 관계없이 전체 기간 견인 기준이고, 설치 전 현장 확인이 필요합니다.` : '';
+    blockNote(m) + `미사용 주차구역(${fmt(m.old_zones)}곳) ${m.zone_m}m 안 후보는 재활성화 후보(굵은 파란 테두리)로 표시합니다. 위 기간 선택과 관계없이 전체 기간 견인 기준이고, 설치 전 현장 확인이 필요합니다.` : '';
   if (mapReady) renderSel();
+}
+function blockNote(m) {
+  const sum = o => Object.values(o || {}).reduce((a, b) => a + b, 0);
+  const parts = [m.blocked_osm && '큰길 차로·중앙분리대·철도·군부대(OpenStreetMap)', m.blocked_landcover && '산림·하천·습지(ESA WorldCover 토지피복)'].filter(Boolean);
+  if (!parts.length) return '<b>킥보드를 세울 수 없는 곳(차로·철도·군부대·산·강)을 거르는 자료가 아직 반영되지 않았습니다.</b> ';
+  return `${parts.join(', ')} 위에 찍힌 지점은 ${40}m 안의 세울 수 있는 곳으로 옮기거나(${fmt(sum(m.moved))}곳) 후보에서 뺐습니다(${fmt(sum(m.dropped))}곳). `;
 }
 function downloadCand() {
   const rows = candRows(), m = T.meta.cand;
