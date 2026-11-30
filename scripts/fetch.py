@@ -19,6 +19,8 @@
 - pm_parking:   PM 주차구역 points (경기도 openapi, needs GYEONGGI; 천안, 김해, 부산 해운대·부산진 odcloud tables)
 - terrain:      elevation (Mapzen Terrain Tiles on AWS Open Data, terrarium PNG, zoom TERRAIN_Z ≈ 60 m; mostly SRTM in
                 Korea, a surface model that includes buildings), one Web Mercator mosaic in terrain.npz
+- seoul_blockers: OpenStreetMap places in 서울 where a PM cannot be parked, for the 주차구역 후보: the carriageways of
+                large roads (motorway … secondary, not in tunnels), surface railways and military / airfield areas
 - landcover:    ESA WorldCover 2021 v200 (10 m land cover, CC BY 4.0, AWS Open Data), read from its overviews at
                 1/LANDCOVER_PER_DEG degree (≈ 70 m) into landcover.npz
 
@@ -75,10 +77,10 @@ AGE_DONG = "https://apis.data.go.kr/1741000/admmSexdAgePpltn/selectAdmmSexdAgePp
 LH_SPEC = "https://infuser.odcloud.kr/oas/docs?namespace=15080989/v1"  # 한국토지주택공사 전국 LH아파트 단지정보
 PM_ACCIDENTS = "15150556"  # 한국도로교통공단_개인형이동장치PM 교통사고 합성데이터 (odcloud namespace)
 SOURCES = ["admin_dong", "dong_pop", "age", "age_dong", "stops_molit", "stops_osm", "stations_osm", "lh", "pm_accidents", "pm_fleet", "pm_parking", "bike_road", "terrain", "landcover",
-           "routes", "stores", "trips"]
-OPTIONAL = {"age", "age_dong", "lh", "routes", "stores", "trips", "terrain", "landcover", "pm_accidents", "pm_fleet", "pm_parking", "bike_road"}  # the page is built without them (their figures stay empty)
+           "routes", "stores", "trips", "seoul_blockers"]
+OPTIONAL = {"seoul_blockers", "age", "age_dong", "lh", "routes", "stores", "trips", "terrain", "landcover", "pm_accidents", "pm_fleet", "pm_parking", "bike_road"}  # the page is built without them (their figures stay empty)
 FRESH_DAYS = {"admin_dong": 7, "dong_pop": 7, "stops_molit": 30, "stops_osm": 7, "stations_osm": 7, "lh": 30, "age": 7, "age_dong": 7,
-              "terrain": 365, "landcover": 365, "pm_accidents": 7, "pm_fleet": 7, "pm_parking": 7, "bike_road": 30}  # refetch after this many days
+              "terrain": 365, "landcover": 365, "seoul_blockers": 30, "pm_accidents": 7, "pm_fleet": 7, "pm_parking": 7, "bike_road": 30}  # refetch after this many days
 FILES = {"routes": "routes", "trips": "trips", "stores": "stores", "terrain": "terrain.npz", "landcover": "landcover.npz"}  # else <name>.json
 BBOX = (124.5, 33.0, 132.0, 38.7)  # lon0, lat0, lon1, lat1, as in build.py
 TERRAIN = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
@@ -276,6 +278,51 @@ def fetch_stops_molit(_key):
     if len(out) < 100000:
         raise RuntimeError(f"only {len(out)} stops")
     save_json("stops_molit.json", {"collected": day, "stops": out})
+
+
+SEOUL_BLOCKERS_QUERY = """[out:json][timeout:300];
+(
+  way["highway"~"^(motorway|trunk|primary|secondary|motorway_link|trunk_link|primary_link)$"]["tunnel"!~"^(yes|building_passage)$"]({b});
+  way["railway"~"^(rail|subway|light_rail|narrow_gauge)$"]["tunnel"!="yes"]({b});
+  way["landuse"="military"]({b}); relation["landuse"="military"]({b});
+  way["military"]({b}); relation["military"]({b});
+  way["aeroway"="aerodrome"]({b});
+);
+out geom;"""
+SEOUL_BBOX = "37.42,126.76,37.71,127.19"  # s, w, n, e
+
+
+def fetch_seoul_blockers(_key):
+    """raw/seoul_blockers.json = {roads: [[half width m, [[lon, lat], …]], …], rails: [[[lon, lat], …], …], areas: [ring, …]}.
+    Half width from the width tag, else lanes × 3.25 m, else by class (a one-way carriageway counts as narrower)."""
+    _overpass_start.clear()
+    out = {"fetched": date.today().isoformat(), "roads": [], "rails": [], "areas": []}
+    rnd = lambda g: [[round(p["lon"], 6), round(p["lat"], 6)] for p in g]
+    base = {"motorway": 12, "trunk": 10, "primary": 9, "secondary": 6.5}
+    for el in overpass(SEOUL_BLOCKERS_QUERY.format(b=SEOUL_BBOX)):
+        t = el.get("tags", {})
+        if el["type"] == "way" and "highway" in t and el.get("geometry"):
+            hw = None
+            try:
+                hw = float(re.sub(r"[^0-9.]", "", t.get("width", "")) or 0) / 2 or None
+            except ValueError:
+                pass
+            if hw is None and t.get("lanes", "").isdigit():
+                hw = int(t["lanes"]) * 3.25 / 2 + 0.5
+            if hw is None:
+                cls_ = t["highway"].replace("_link", "")
+                hw = 4 if t["highway"].endswith("_link") else base.get(cls_, 6) / (1.6 if t.get("oneway") == "yes" else 1)
+            out["roads"].append([round(hw, 1), rnd(el["geometry"])])
+        elif el["type"] == "way" and "railway" in t and el.get("geometry"):
+            out["rails"].append(rnd(el["geometry"]))
+        elif el["type"] == "way" and el.get("geometry"):
+            out["areas"].append(rnd(el["geometry"]))
+        elif el["type"] == "relation":
+            out["areas"] += [rnd(m["geometry"]) for m in el.get("members", []) if m.get("role") == "outer" and m.get("geometry")]
+    print(f"seoul_blockers: {len(out['roads'])} road ways, {len(out['rails'])} railway ways, {len(out['areas'])} military/airfield rings", flush=True)
+    if len(out["roads"]) < 1000:
+        raise RuntimeError(f"only {len(out['roads'])} road ways")
+    save_json("seoul_blockers.json", out)
 
 
 def fetch_stops_osm(_key):

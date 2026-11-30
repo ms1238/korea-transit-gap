@@ -915,6 +915,78 @@ CAND_RECENT = "2024-12-01"  # 서울 전면 즉시견인 from here
 SEOUL_BOX = (126.76, 37.42, 127.19, 37.71)
 
 
+BLOCK_RAIL_M, BLOCK_AREA_M, BLOCK_MEDIAN_M, BLOCK_SNAP_M = 6, 10, 20, 40
+BLOCK_LANDCOVER = (10, 80, 90)  # ESA WorldCover: tree cover (산), water (한강·하천), wetland
+
+
+class TowBlockers:
+    """Where a PM cannot be parked, in the 후보 metres (x = (lon - 127)·kx, y = (lat - lat0)·ky): the carriageway of a large road
+    (OSM centre line buffered by its half width), between two such carriageways (a median: road on opposite sides within
+    BLOCK_MEDIAN_M), on a surface railway (BLOCK_RAIL_M), in a military / airfield area (+BLOCK_AREA_M), and on forest, water
+    or wetland (WorldCover). check(x, y) -> (x, y, reason): the point itself, or the nearest free point within BLOCK_SNAP_M
+    for a road, railway or land-cover hit, or None with the reason when there is none (military areas are never snapped)."""
+
+    def __init__(self, kx, ky, lat0):
+        self.kx, self.ky, self.lat0 = kx, ky, lat0
+        self.polys, self.lines, self.areas, self.lc = [], [], [], None
+        path = os.path.join(RAW, "seoul_blockers.json")
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as f:
+                b = json.load(f)
+            xy = lambda g: [((lo - 127) * kx, (la - lat0) * ky) for lo, la in g]
+            for hw, g in b["roads"]:
+                if len(g) >= 2:
+                    ln = shapely.LineString(xy(g)); self.lines.append(ln); self.polys.append(ln.buffer(hw, cap_style="flat"))
+            for g in b["rails"]:
+                if len(g) >= 2:
+                    self.polys.append(shapely.LineString(xy(g)).buffer(BLOCK_RAIL_M, cap_style="flat"))
+            for g in b["areas"]:
+                if len(g) >= 4:
+                    a = shapely.Polygon(xy(g)); self.areas.append((a if a.is_valid else a.buffer(0)).buffer(BLOCK_AREA_M))
+        self.ptree = shapely.STRtree(self.polys) if self.polys else None
+        self.ltree = shapely.STRtree(self.lines) if self.lines else None
+        self.atree = shapely.STRtree(self.areas) if self.areas else None
+        lc = os.path.join(RAW, "landcover.npz")
+        if os.path.exists(lc):
+            z = np.load(lc)
+            self.lc, self.lc_lon0, self.lc_lat1, self.lc_k = z["lc"], float(z["lon0"]), float(z["lat1"]), int(z["per_deg"])
+        self.osm = bool(self.polys)
+        rings = [(r, a) for r in (5, 10, 15, 20, 30, BLOCK_SNAP_M) for a in np.linspace(0, 2 * np.pi, 16, endpoint=False)]
+        self.offsets = [(r * np.cos(a), r * np.sin(a)) for r, a in rings]
+
+    def reason(self, x, y):
+        pt = shapely.Point(x, y)
+        if self.atree is not None and len(self.atree.query(pt, predicate="intersects")):
+            return "military"
+        if self.lc is not None:
+            i, j = int((self.lc_lat1 - (y / self.ky + self.lat0)) * self.lc_k), int((x / self.kx + 127 - self.lc_lon0) * self.lc_k)
+            if 0 <= i < self.lc.shape[0] and 0 <= j < self.lc.shape[1] and self.lc[i, j] in BLOCK_LANDCOVER:
+                return "landcover"
+        if self.ptree is not None and len(self.ptree.query(pt, predicate="intersects")):
+            return "road"
+        if self.ltree is not None:
+            vs = []
+            for k in self.ltree.query(pt, predicate="dwithin", distance=BLOCK_MEDIAN_M):
+                q = self.lines[k].interpolate(self.lines[k].project(pt))
+                v = np.array([q.x - x, q.y - y]); n = np.hypot(*v)
+                if n > 0.5:
+                    vs.append(v / n)
+            if any(np.dot(a, b) < -0.5 for i, a in enumerate(vs) for b in vs[i + 1:]):
+                return "median"
+        return None
+
+    def check(self, x, y):
+        r = self.reason(x, y)
+        if r is None:
+            return x, y, None
+        if r == "military":
+            return None, None, r
+        for dx, dy in self.offsets:
+            if self.reason(x + dx, y + dy) is None:
+                return x + dx, y + dy, r
+        return None, None, r
+
+
 def seoul_zones(used=True):
     """서울 PM 주차구역 (사용 = Y, or N with used=False): [(lon, lat, ID, 명칭)] from scripts/static/seoul_pm_zones.csv."""
     path = os.path.join(os.path.dirname(__file__), "static", "seoul_pm_zones.csv")
@@ -925,7 +997,7 @@ def seoul_zones(used=True):
                 if r["사용"] == ("Y" if used else "N") and r["경도"] and SEOUL_BOX[1] < float(r["위도"]) < SEOUL_BOX[3]]
 
 
-def tow_candidates(recs, zones, old_zones, stops, stations, inside=None):
+def tow_candidates(recs, zones, old_zones, stops, stations, inside=None, blockers=None):
     """후보 for both densities: a list of dicts (lon, lat, kind T/S/B, n, r, near transit, 재활성화 zone index, 20/30
     flags, record index of the nearest 견인) and a summary. stops: [(lon, lat)], stations: [(lon, lat, name)];
     inside(lon, lat) -> bool keeps the 역·정류장 in 서울."""
@@ -957,6 +1029,20 @@ def tow_candidates(recs, zones, old_zones, stops, stations, inside=None):
         _, ni = ttree.query(xy)
         for j in np.flatnonzero(f):
             pool.append((pr, -cnt[j], xy[j, 0], xy[j, 1], kind, cnt[j], rc[j], tw[ni[j]][0], pts[j][2] if kind == "S" else ""))
+    # never on a road carriageway, railway, military area, forest or water: move up to BLOCK_SNAP_M or drop
+    moved, dropped = collections.Counter(), collections.Counter()
+    if blockers is not None:
+        ok = []
+        for p in pool:
+            x, y, why = blockers.check(p[2], p[3])
+            if x is None:
+                dropped[why] += 1
+                continue
+            if why:
+                moved[why] += 1
+                p = p[:2] + (x, y) + p[4:]
+            ok.append(p)
+        pool = ok
     pool.sort(key=lambda p: (p[0], p[1]))
     gap_xy = {kind: P([p[0] for p in pts], [p[1] for p in pts])[free(P([p[0] for p in pts], [p[1] for p in pts]))] if pts else np.empty((0, 2))
               for kind, pts in (("S", stations), ("B", stops))}
@@ -1002,7 +1088,8 @@ def tow_candidates(recs, zones, old_zones, stops, stations, inside=None):
         out.append({"lon": x / kx + 127, "lat": y / ky + lat0, "kind": p[4], "n": p[5], "r": p[6], "tr": tr, "re": re,
                     "q20": key in in20, "q30": key in in30, "rec": p[7], "name": p[8]})
     # 역·정류장 without a zone in use, and how many are within CAND_ZONE_M of a 후보 (for each density)
-    summ = {"stations": len(stations), "stops": len(stops), "gap_S": len(gap_xy["S"]), "gap_B": len(gap_xy["B"]), "active_km2": len(active),
+    summ = {"blocked_osm": bool(blockers and blockers.osm), "blocked_landcover": bool(blockers is not None and blockers.lc is not None),
+            "moved": dict(moved), "dropped": dict(dropped), "stations": len(stations), "stops": len(stops), "gap_S": len(gap_xy["S"]), "gap_B": len(gap_xy["B"]), "active_km2": len(active),
             "zones_in_active": int(sum(1 for x, y in zxy if km(x, y) in active))}
     for t in CAND_PER_KM2:
         cxy = np.array([(p[2], p[3]) for p in picks[t]]) if picks[t] else np.empty((0, 2))
@@ -1061,7 +1148,8 @@ def write_seoul_tow(dongs=None, geoms=None, stops=None, stations=None):
         with open(os.environ["TOW_TEST_TRANSIT"], encoding="utf-8") as f:
             tt = json.load(f)
         stops, stations = tt["stops"], tt["stations"]
-    cands, csum = tow_candidates(recs, zones, old_zones, stops or [], stations or [], inside)
+    blockers = TowBlockers(111320 * math.cos(math.radians(37.55)), 110940, 37.55)
+    cands, csum = tow_candidates(recs, zones, old_zones, stops or [], stations or [], inside, blockers)
     cands.sort(key=lambda c: (-c["n"], c["kind"]))
     cand = {k: [] for k in ("lon", "lat", "k", "n", "r", "tr", "re", "q", "g", "nm")}
     for c in cands:
