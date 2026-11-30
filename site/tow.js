@@ -51,7 +51,7 @@ async function main() {
   $('play').onclick = togglePlay;
   $('cursor').oninput = e => { st.cur = +e.target.value; stopPlay(); renderCursor(); };
   $('csv').onclick = downloadCsv;
-  for (const id of ['cand-on', 'cand-q', 'cand-rec']) $(id).onchange = renderCand;
+  for (const id of ['cand-on', 'cand-q', 'cand-k', 'cand-rec']) $(id).onchange = renderCand;
   $('cand-csv').onclick = downloadCand;
   legend($('main-legend'), STACK.map(s => [SCOL[s], S[s]]));
   legend($('dur-legend'), [[SCOL[0], '견인'], [SCOL[1], '운영사 수거·이동']]);
@@ -379,14 +379,15 @@ function initMap() {
     const zpop = new maplibregl.Popup({ closeButton: false, closeOnClick: false });
     map.addSource('cand', { type: 'geojson', data: candGeo() });
     map.addLayer({ id: 'cand', type: 'circle', source: 'cand', layout: { visibility: 'none' }, paint: {
-      'circle-color': ['match', ['get', 't'], 'A', CTIER.A, 'B', CTIER.B, CTIER.C],
-      'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, ['interpolate', ['linear'], ['get', 'n'], 3, 2.5, 400, 8], 15, ['interpolate', ['linear'], ['get', 'n'], 3, 5, 400, 15]],
-      'circle-stroke-color': ['case', ['>', ['get', 'r'], 0], '#0b0b0b', '#ffffff'], 'circle-stroke-width': ['case', ['>', ['get', 'r'], 0], 1.2, 1] } });
+      'circle-color': ['match', ['get', 't'], 'A', CTIER.A, 'B', CTIER.B, 'C', CTIER.C, 'S', CTIER.S, CTIER.B_],
+      'circle-radius': ['interpolate', ['linear'], ['zoom'], 10, ['interpolate', ['linear'], ['get', 'n'], 0, 2.5, 400, 8], 15, ['interpolate', ['linear'], ['get', 'n'], 0, 5, 400, 15]],
+      'circle-stroke-color': ['case', ['get', 're'], '#2a78d6', ['>', ['get', 'r'], 0], '#0b0b0b', '#ffffff'],
+      'circle-stroke-width': ['case', ['get', 're'], 3, ['>', ['get', 'r'], 0], 1.2, 1] } });
     const cpop = new maplibregl.Popup({ closeButton: false, closeOnClick: false, maxWidth: '280px' });
     map.on('mousemove', 'cand', e => {
       const p = e.features[0].properties, [lo, la] = e.features[0].geometry.coordinates;
       map.getCanvas().style.cursor = 'pointer';
-      cpop.setLngLat(e.lngLat).setHTML(`<div class="tt">주차구역 후보 #${p.rank} · ${p.t}등급</div>` + tipRows([[null, '구', esc(p.gu)], [null, `반경 ${T.meta.cand.r}m 견인 (전체)`, fmt(p.n)], [null, `그중 ${T.meta.cand.recent.slice(0, 7).replace('-', '.')} 이후`, fmt(p.r)], [null, '1km 격자 안 순위', p.cr + '위'], [null, '위도, 경도', `${la.toFixed(5)}, ${lo.toFixed(5)}`]])).addTo(map);
+      cpop.setLngLat(e.lngLat).setHTML(`<div class="tt">주차구역 후보 #${p.rank} · ${esc(p.label)}</div>` + tipRows([[null, '구', esc(p.gu)], [null, `반경 ${T.meta.cand.r}m 견인 (전체)`, fmt(p.n)], [null, `그중 ${T.meta.cand.recent.slice(0, 7).replace('-', '.')} 이후`, fmt(p.r)], [null, `${T.meta.cand.zone_m}m 안 주차구역 없는 역·정류장`, esc(p.trl) || '없음'], [null, '위도, 경도', `${la.toFixed(5)}, ${lo.toFixed(5)}`]]) + (p.re ? `<div class="tr"><span><b>재활성화 후보</b>: 미사용 주차구역 '${esc(p.re)}' ${T.meta.cand.zone_m}m 안</span></div>` : '')).addTo(map);
     });
     map.on('mouseleave', 'cand', () => { map.getCanvas().style.cursor = ''; cpop.remove(); });
     const pop = new maplibregl.Popup({ closeButton: false, closeOnClick: false, maxWidth: '260px' });
@@ -424,49 +425,60 @@ function drawMap(idx) {
     `<div class="row"><small>${fmt(agg.size)}칸 · 약 200 m 칸으로 묶음</small></div>` + candLegend();
 }
 
-// --- PM 주차구역 후보 (built from all 견인 in build.py; not filtered by the 기간 above) ---------------------------------
-const CTIER = { A: '#9c3417', B: '#f08a4f', C: '#fde3d0' };
-const ctier = n => n >= 10 ? 'A' : n >= 5 ? 'B' : 'C';
+// --- PM 주차구역 후보 (build.py: 견인 hotspots + 역·정류장 without a zone, even density; not filtered by the 기간 above)
+const CTIER = { A: '#9c3417', B: '#f08a4f', C: '#fde3d0', S: '#6a4ce2', B_: '#00b894' };
+const KIND = { T: '견인 지점', S: '지하철·철도역', B: '버스정류장' };
+const ctier = (k, n) => k === 'S' ? 'S' : k === 'B' ? 'B_' : n >= 10 ? 'A' : n >= 5 ? 'B' : 'C';
+const clabel = x => x.k === 'T' ? `견인 지점 ${x.t}등급` : `${KIND[x.k]}${x.nm ? ' ' + x.nm : ''} (주차구역 없음)`;
 function candRows() {
-  const c = T.cand, q = +$('cand-q').value, rec = $('cand-rec').checked;
-  const rows = c.n.map((n, i) => ({ i, lon: c.lon[i], lat: c.lat[i], n, r: c.r[i], cr: c.cr[i], gu: c.g[i] == null ? '' : T.gu[c.g[i]], t: ctier(n) }))
-    .filter(x => x.cr <= q && (!rec || x.r > 0)).sort((a, b) => b.n - a.n || b.r - a.r);
-  rows.forEach((x, k) => { x.rank = k + 1; });
+  const c = T.cand, q = $('cand-q').value === '20' ? 1 : 2, kf = $('cand-k').value, rec = $('cand-rec').checked;
+  const rows = c.n.map((n, i) => ({ i, lon: c.lon[i], lat: c.lat[i], n, r: c.r[i], k: c.k[i], q: c.q[i], gu: c.g[i] == null ? '' : T.gu[c.g[i]],
+    nm: c.nm[i], tr: c.tr[i], re: c.re[i] == null ? '' : T.old_zones[c.re[i]][2], t: ctier(c.k[i], n) }))
+    .filter(x => (x.q & q) && (!kf || (kf === 're' ? x.re : x.k === kf)) && (!rec || x.r > 0))
+    .sort((a, b) => b.n - a.n || b.r - a.r || a.k.localeCompare(b.k));
+  rows.forEach((x, k) => { x.rank = k + 1; x.label = clabel(x); x.trl = [x.tr.includes('S') && '지하철·철도역', x.tr.includes('B') && '버스정류장'].filter(Boolean).join(', '); });
   return rows;
 }
 function candGeo() {
   return { type: 'FeatureCollection', features: candRows().reverse().map(x => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [x.lon, x.lat] },
-    properties: { rank: x.rank, n: x.n, r: x.r, cr: x.cr, gu: x.gu, t: x.t } })) };
+    properties: { rank: x.rank, n: x.n, r: x.r, gu: x.gu, t: x.t, label: x.label, trl: x.trl, re: x.re } })) };
 }
 function candLegend() {
   if (!$('cand-on').checked) return '';
-  return `<div class="t" style="margin-top:6px"><span>주차구역 후보 (반경 ${T.meta.cand.r}m 견인)</span></div>` +
-    [['A', '10건 이상'], ['B', '5~9건'], ['C', `${T.meta.cand.min}~4건`]].map(([t, l]) => `<div class="row"><i class="pt" style="background:${CTIER[t]}"></i>${t} ${l}</div>`).join('') +
-    `<div class="row"><i class="pt" style="background:#fff;outline:1.5px solid #0b0b0b"></i>검은 테두리: ${T.meta.cand.recent.slice(0, 7).replace('-', '.')} 이후 견인 있음</div>` +
-    (T.zones?.length ? `<div class="row"><i class="pt" style="background:#fff;outline:2px solid #2a78d6"></i>기존 서울 PM 주차구역 (사용 중)</div>` : '');
+  const m = T.meta.cand;
+  return `<div class="t" style="margin-top:6px"><span>주차구역 후보</span></div>` +
+    [['A', `견인 지점: 반경 ${m.r}m 10건+`], ['B', '견인 지점: 5~9건'], ['C', `견인 지점: ${m.min}~4건`], ['S', `지하철·철도역 (${m.zone_m}m 안 주차구역 없음)`], ['B_', `버스정류장 (${m.zone_m}m 안 주차구역 없음)`]]
+      .map(([t, l]) => `<div class="row"><i class="pt" style="background:${CTIER[t]}"></i>${l}</div>`).join('') +
+    `<div class="row"><i class="pt" style="background:#fff;outline:1.5px solid #0b0b0b"></i>검은 테두리: ${m.recent.slice(0, 7).replace('-', '.')} 이후 견인 있음</div>` +
+    `<div class="row"><i class="pt" style="background:#fff;outline:3px solid #2a78d6"></i>굵은 파란 테두리: 재활성화 후보</div>` +
+    (T.zones?.length ? `<div class="row"><i class="pt" style="background:#fff;outline:2px solid #2a78d6;transform:scale(.7)"></i>작은 흰 원: 기존 서울 PM 주차구역 (사용 중)</div>` : '');
 }
 function renderCand() {
   if (!T.cand) { $('cand-on').closest('.cand-opts').hidden = true; return; }
-  const on = $('cand-on').checked, rows = candRows(), m = T.meta.cand;
+  const on = $('cand-on').checked, rows = candRows(), m = T.meta.cand, qv = $('cand-q').value;
   if (mapReady) {
     map.getSource('cand').setData(candGeo());
     map.setLayoutProperty('cand', 'visibility', on ? 'visible' : 'none');
     map.setLayoutProperty('zones', 'visibility', on ? 'visible' : 'none');
     map.setPaintProperty('cells', 'circle-opacity', on ? 0.25 : 0.8);
   }
-  const by = { A: 0, B: 0, C: 0 }; rows.forEach(x => by[x.t]++);
-  const note = $('cand-note'); note.hidden = !on;
-  note.innerHTML = on ? `<b>주차구역 후보 ${fmt(rows.length)}곳</b> (A ${fmt(by.A)} · B ${fmt(by.B)} · C ${fmt(by.C)}). 견인 ${m.min_cell}건 이상인 1km 격자마다, 반경 ${m.r}m 안 견인이 많은 지점을 ${m.spacing}m 이상 떨어지게 1km²당 최대 ${$('cand-q').value}곳까지 골랐습니다(반경 안 견인 ${m.min}건 이상). ` +
-    (m.zones ? `사용 중인 서울 PM 주차구역 ${fmt(m.zones)}곳에서 ${m.zone_m}m 안에 있는 지점도 후보에서 뺐습니다(파란 원). ` : '') + `위 기간 선택과 관계없이 전체 기간 견인으로 고른 것이고, 신고 위치(GPS) 기준이라 설치 전 현장 확인이 필요합니다.` : '';
+  const by = { T: 0, S: 0, B: 0 }; rows.forEach(x => by[x.k]++);
+  const nre = rows.filter(x => x.re).length, note = $('cand-note'); note.hidden = !on;
+  const cov = k => m[`gap_${k}`] ? `${fmt(m[`cov${qv}_${k}`])}/${fmt(m[`gap_${k}`])}곳(${pct(m[`cov${qv}_${k}`], m[`gap_${k}`])})` : '-';
+  note.innerHTML = on ? `<b>주차구역 후보 ${fmt(rows.length)}곳</b>: 견인 지점 ${fmt(by.T)} · 지하철·철도역 ${fmt(by.S)} · 버스정류장 ${fmt(by.B)}, 그중 재활성화 후보 ${fmt(nre)}곳. ` +
+    `<b>균등 밀도</b>: 500m 칸(¼km²)마다 1km²당 ${qv}곳의 ¼을 목표로, 이미 있는 주차구역(사용 중 ${fmt(m.zones)}곳)을 먼저 세고 모자란 만큼만 채웁니다. 채우는 순서는 ① 반경 ${m.r}m 견인 ${m.strong}건 이상 지점 ② ${m.zone_m}m 안에 주차구역이 없는 지하철·철도역 ③ 견인 ${m.min}~${m.strong - 1}건 지점 ④ 주차구역 없는 버스정류장이고, 후보끼리는 ${m.spacing}m 이상, 사용 중 주차구역과는 ${m.zone_m}m 이상 떨어뜨립니다. ` +
+    (m.stations || m.stops ? `주차구역 없는 역 가운데 후보 ${m.zone_m}m 안에 드는 곳 ${cov('S')}, 정류장 ${cov('B')} (밀도 상한 때문에 다 채우지 못한 곳이 남습니다). ` : '<b>역·정류장 자료가 아직 반영되지 않았습니다.</b> ') +
+    `미사용 주차구역(${fmt(m.old_zones)}곳) ${m.zone_m}m 안 후보는 재활성화 후보(굵은 파란 테두리)로 표시합니다. 위 기간 선택과 관계없이 전체 기간 견인 기준이고, 설치 전 현장 확인이 필요합니다.` : '';
   if (mapReady) renderSel();
 }
 function downloadCand() {
   const rows = candRows(), m = T.meta.cand;
-  const head = ['순위', '등급', '위도', '경도', '구', `반경${m.r}m_견인_전체`, `반경${m.r}m_견인_${m.recent.slice(0, 7)}이후`, '1km격자내순위', `기존주차구역_${m.zone_m}m_제외`];
-  const body = rows.map(x => [x.rank, x.t, x.lat.toFixed(5), x.lon.toFixed(5), x.gu, x.n, x.r, x.cr, m.zones ? '적용' : '미적용'].join(','));
-  const blob = new Blob(['\ufeff' + [head.join(','), ...body].join('\n')], { type: 'text/csv' });
+  const q = v => `"${String(v ?? '').replace(/"/g, '""')}"`;
+  const head = ['순위', '종류', '등급', '역이름', '위도', '경도', '구', `반경${m.r}m_견인_전체`, `반경${m.r}m_견인_${m.recent.slice(0, 7)}이후`, `${m.zone_m}m안_주차구역없는_역정류장`, '재활성화후보_미사용주차구역', '밀도기준'];
+  const body = rows.map(x => [x.rank, KIND[x.k], x.k === 'T' ? x.t : '', q(x.nm), x.lat.toFixed(5), x.lon.toFixed(5), x.gu, x.n, x.r, q(x.trl), q(x.re), `1km2당 ${$('cand-q').value}곳`].join(','));
+  const blob = new Blob(['﻿' + [head.join(','), ...body].join('\n')], { type: 'text/csv' });
   const l = document.createElement('a'); l.href = URL.createObjectURL(blob);
-  l.download = `seoul_pm_parking_candidates_${$('cand-q').value}per_km2${$('cand-rec').checked ? '_recent' : ''}.csv`; document.body.appendChild(l); l.click(); l.remove();
+  l.download = `seoul_pm_parking_candidates_${$('cand-q').value}per_km2${$('cand-k').value ? '_' + $('cand-k').value : ''}${$('cand-rec').checked ? '_recent' : ''}.csv`; document.body.appendChild(l); l.click(); l.remove();
 }
 
 // --- table ----------------------------------------------------------------------------------------------------------
