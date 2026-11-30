@@ -899,59 +899,122 @@ def write_beam(dongs, geoms):
 
 
 TOW_CELL = 0.002  # 서울 견인 map cells (degrees, about 180 m × 220 m)
-# PM 주차구역 후보 from the 견인 points: per 1 km square with CAND_MIN_CELL+ 견인, the points with the most 견인 within
-# CAND_R m, at least CAND_SPACING m apart, at least CAND_MIN 견인 each, up to CAND_MAX per km² (the page shows 20 or 30),
-# never within CAND_ZONE_M of an existing 서울 PM 주차구역 in use (scripts/static/seoul_pm_zones.csv, 사용 = Y)
-CAND_R, CAND_SPACING, CAND_MIN, CAND_MAX, CAND_MIN_CELL, CAND_ZONE_M = 50, 100, 3, 30, 30, 100
+# PM 주차구역 후보: an even density of CAND_PER_KM2 (20 or 30) zones per km², counting the 서울 PM 주차구역 in use
+# (scripts/static/seoul_pm_zones.csv, 사용 = Y). Each 500 m square (a quarter km²) gets a quarter of the target, minus the
+# zones already in it, filled in this order:
+#   1. 견인 hotspots with CAND_STRONG+ 견인 within CAND_R m
+#   2. 지하철·철도역 with no zone (in use or 후보) within CAND_ZONE_M
+#   3. weaker 견인 hotspots (CAND_MIN+ 견인 within CAND_R m)
+#   4. 버스정류장 with no zone within CAND_ZONE_M
+# never within CAND_ZONE_M of a zone in use, at least CAND_SPACING m apart; a 후보 within CAND_ZONE_M of a zone that is
+# no longer used (사용 = N) is marked as a 재활성화 후보. Squares count only inside 1 km squares with CAND_MIN_CELL+
+# 견인 or a 역·정류장 without a zone.
+CAND_R, CAND_SPACING, CAND_MIN, CAND_STRONG, CAND_MIN_CELL, CAND_ZONE_M = 50, 150, 3, 5, 30, 100
+CAND_PER_KM2 = (20, 30)
 CAND_RECENT = "2024-12-01"  # 서울 전면 즉시견인 from here
+SEOUL_BOX = (126.76, 37.42, 127.19, 37.71)
 
 
-def seoul_zones():
-    """서울 PM 주차구역 in use: [(lon, lat, ID, 명칭)] from scripts/static/seoul_pm_zones.csv (서울시 목록)."""
+def seoul_zones(used=True):
+    """서울 PM 주차구역 (사용 = Y, or N with used=False): [(lon, lat, ID, 명칭)] from scripts/static/seoul_pm_zones.csv."""
     path = os.path.join(os.path.dirname(__file__), "static", "seoul_pm_zones.csv")
     if not os.path.exists(path):
         return []
     with open(path, encoding="utf-8") as f:
         return [(float(r["경도"]), float(r["위도"]), r["ID"], r["명칭"]) for r in csv.DictReader(f)
-                if r["사용"] == "Y" and r["경도"] and 37.4 < float(r["위도"]) < 37.72]
+                if r["사용"] == ("Y" if used else "N") and r["경도"] and SEOUL_BOX[1] < float(r["위도"]) < SEOUL_BOX[3]]
 
 
-def tow_candidates(recs, zones=()):
-    """[(lon, lat, n, recent, cell rank, record index)] and the 견인 points left out for lying within CAND_ZONE_M of an
-    existing zone."""
-    import datetime as dt
+def tow_candidates(recs, zones, old_zones, stops, stations, inside=None):
+    """후보 for both densities: a list of dicts (lon, lat, kind T/S/B, n, r, near transit, 재활성화 zone index, 20/30
+    flags, record index of the nearest 견인) and a summary. stops: [(lon, lat)], stations: [(lon, lat, name)];
+    inside(lon, lat) -> bool keeps the 역·정류장 in 서울."""
     lat0 = 37.55
     kx, ky = 111320 * math.cos(math.radians(lat0)), 110940
-    pts = [(i, float(r["lon"]), float(r["lat"]), r["d"] >= CAND_RECENT) for i, r in enumerate(recs) if r["s"] == "T" and r["lat"] and r["lon"]]
-    lon = np.array([p[1] for p in pts]); lat = np.array([p[2] for p in pts]); rec = np.array([p[3] for p in pts])
-    x, y = (lon - 127) * kx, (lat - lat0) * ky
-    tree = cKDTree(np.c_[x, y])
-    near = tree.query_ball_point(np.c_[x, y], CAND_R)
-    n = np.array([len(v) for v in near]); nr = np.array([rec[v].sum() for v in near])
-    near_zone = np.zeros(len(pts), bool)
-    if len(zones):
-        zt = cKDTree(np.array([((z[0] - 127) * kx, (z[1] - lat0) * ky) for z in zones]))
-        near_zone = zt.query(np.c_[x, y], distance_upper_bound=CAND_ZONE_M)[0] <= CAND_ZONE_M
-    cell = (np.floor(x / 1000).astype(int), np.floor(y / 1000).astype(int))
-    by = defaultdict(list)
-    for k in range(len(pts)):
-        by[(cell[0][k], cell[1][k])].append(k)
-    out = []
-    for ks in by.values():
-        if len(ks) < CAND_MIN_CELL:
+    P = lambda lo, la: np.c_[(np.asarray(lo, float) - 127) * kx, (np.asarray(la, float) - lat0) * ky]
+    tw = [(i, float(r["lon"]), float(r["lat"]), r["d"] >= CAND_RECENT) for i, r in enumerate(recs) if r["s"] == "T" and r["lat"] and r["lon"]]
+    txy = P([t[1] for t in tw], [t[2] for t in tw]); trec = np.array([t[3] for t in tw])
+    ttree = cKDTree(txy)
+    near = ttree.query_ball_point(txy, CAND_R)
+    tn = np.array([len(v) for v in near]); tnr = np.array([trec[v].sum() for v in near])
+    keep = lambda lo, la: SEOUL_BOX[0] < lo < SEOUL_BOX[2] and SEOUL_BOX[1] < la < SEOUL_BOX[3] and (inside is None or inside(lo, la))
+    stations = [s for s in stations if keep(s[0], s[1])]
+    stops = [s for s in stops if keep(s[0], s[1])]
+    zxy = P([z[0] for z in zones], [z[1] for z in zones]) if zones else np.empty((0, 2))
+    ztree = cKDTree(zxy) if len(zxy) else None
+    free = lambda xy: np.ones(len(xy), bool) if ztree is None else ztree.query(xy, distance_upper_bound=CAND_ZONE_M)[0] > CAND_ZONE_M
+    # pool: (priority, -n, x, y, kind, n, recent, record index, name)
+    pool = []
+    tfree = free(txy)
+    for k in np.flatnonzero(tfree & (tn >= CAND_MIN)):
+        pool.append((1 if tn[k] >= CAND_STRONG else 3, -tn[k], txy[k, 0], txy[k, 1], "T", int(tn[k]), int(tnr[k]), tw[k][0], ""))
+    for kind, pts, pr in (("S", stations, 2), ("B", stops, 4)):
+        if not pts:
             continue
-        chosen = []
-        for k in sorted(ks, key=lambda k: (-n[k], -nr[k])):
-            if n[k] < CAND_MIN or len(chosen) >= CAND_MAX:
-                break
-            if near_zone[k] or any((x[k] - x[j]) ** 2 + (y[k] - y[j]) ** 2 < CAND_SPACING ** 2 for j in chosen):
+        xy = P([p[0] for p in pts], [p[1] for p in pts]); f = free(xy)
+        cnt = [len(v) for v in ttree.query_ball_point(xy, CAND_R)]
+        rc = [int(trec[v].sum()) for v in ttree.query_ball_point(xy, CAND_R)]
+        _, ni = ttree.query(xy)
+        for j in np.flatnonzero(f):
+            pool.append((pr, -cnt[j], xy[j, 0], xy[j, 1], kind, cnt[j], rc[j], tw[ni[j]][0], pts[j][2] if kind == "S" else ""))
+    pool.sort(key=lambda p: (p[0], p[1]))
+    gap_xy = {kind: P([p[0] for p in pts], [p[1] for p in pts])[free(P([p[0] for p in pts], [p[1] for p in pts]))] if pts else np.empty((0, 2))
+              for kind, pts in (("S", stations), ("B", stops))}
+    # active 1 km squares: 견인 CAND_MIN_CELL+ or a 역·정류장 without a zone
+    km = lambda x, y: (int(np.floor(x / 1000)), int(np.floor(y / 1000)))
+    tcnt = collections.Counter(km(x, y) for x, y in txy)
+    active = {c for c, v in tcnt.items() if v >= CAND_MIN_CELL} | {km(x, y) for g in gap_xy.values() for x, y in g}
+    sub = lambda x, y: (int(np.floor(x / 500)), int(np.floor(y / 500)))
+    zsub = collections.Counter(sub(x, y) for x, y in zxy)
+    picks = {}
+    for target in CAND_PER_KM2:
+        q = target / 4
+        used = collections.Counter(zsub)
+        chosen, ctree_pts = [], []
+        grid = defaultdict(list)  # 150 m buckets for the spacing test
+        for p in pool:
+            x, y = p[2], p[3]
+            if km(x, y) not in active:
                 continue
-            chosen.append(k)
-        out += [(lon[k], lat[k], int(n[k]), int(nr[k]), r + 1, pts[k][0]) for r, k in enumerate(chosen)]
-    return out, int((near_zone & (n >= CAND_MIN)).sum())
+            sc = sub(x, y)
+            if used[sc] >= q:
+                continue
+            bx, by_ = int(x // CAND_SPACING), int(y // CAND_SPACING)
+            near_pts = [c for dx in (-1, 0, 1) for dy in (-1, 0, 1) for c in grid[(bx + dx, by_ + dy)]]
+            if any((x - cx) ** 2 + (y - cy) ** 2 < CAND_SPACING ** 2 for cx, cy in near_pts):
+                continue
+            grid[(bx, by_)].append((x, y)); used[sc] += 1
+            chosen.append(p)
+        picks[target] = chosen
+    allp = {(p[2], p[3]): p for t in CAND_PER_KM2 for p in picks[t]}
+    in20 = {(p[2], p[3]) for p in picks[20]}; in30 = {(p[2], p[3]) for p in picks[30]}
+    oxy = P([z[0] for z in old_zones], [z[1] for z in old_zones]) if old_zones else None
+    otree = cKDTree(oxy) if oxy is not None else None
+    stree = {k: cKDTree(v) if len(v) else None for k, v in gap_xy.items()}
+    out = []
+    for key, p in allp.items():
+        x, y = key
+        re = None
+        if otree is not None:
+            dd, oi = otree.query((x, y))
+            re = int(oi) if dd <= CAND_ZONE_M else None
+        tr = "".join(k for k in ("S", "B") if stree[k] is not None and stree[k].query((x, y))[0] <= CAND_ZONE_M)
+        out.append({"lon": x / kx + 127, "lat": y / ky + lat0, "kind": p[4], "n": p[5], "r": p[6], "tr": tr, "re": re,
+                    "q20": key in in20, "q30": key in in30, "rec": p[7], "name": p[8]})
+    # 역·정류장 without a zone in use, and how many are within CAND_ZONE_M of a 후보 (for each density)
+    summ = {"stations": len(stations), "stops": len(stops), "gap_S": len(gap_xy["S"]), "gap_B": len(gap_xy["B"]), "active_km2": len(active),
+            "zones_in_active": int(sum(1 for x, y in zxy if km(x, y) in active))}
+    for t in CAND_PER_KM2:
+        cxy = np.array([(p[2], p[3]) for p in picks[t]]) if picks[t] else np.empty((0, 2))
+        ct = cKDTree(cxy) if len(cxy) else None
+        for k in ("S", "B"):
+            g = gap_xy[k]
+            summ[f"cov{t}_{k}"] = int((ct.query(g)[0] <= CAND_ZONE_M).sum()) if ct is not None and len(g) else 0
+        summ[f"n{t}"] = len(picks[t])
+    return out, summ
 
 
-def write_seoul_tow(dongs=None, geoms=None):
+def write_seoul_tow(dongs=None, geoms=None, stops=None, stations=None):
     """site/data/seoul_tow.json from scripts/static/seoul_tow.csv (서울시 PM 견인 신고 내역, see seoul_tow_csv.py), one
     column per field so the page can filter any date range: d = days since meta.start, h = hour, g = 구 index, s = 상태
     index (meta.status), k = 1 for 즉시 견인 구역, m = minutes from 신고 to 조치 (null without 조치일), b = 조치 주체 index
@@ -988,19 +1051,30 @@ def write_seoul_tow(dongs=None, geoms=None):
                 cells.append([round(key[0] * TOW_CELL, 4), round(key[1] * TOW_CELL, 4)])
             c = ci[key]
         cols["c"].append(c)
-    zones = seoul_zones()
-    cands, by_zone = tow_candidates(recs, zones)
-    cand = {k: [] for k in ("lon", "lat", "n", "r", "cr", "g")}
-    for lo, la, n_, nr, cr, i in cands:
-        cand["lon"].append(round(float(lo), 5)); cand["lat"].append(round(float(la), 5))
-        cand["n"].append(n_); cand["r"].append(nr); cand["cr"].append(cr); cand["g"].append(gi.get(recs[i]["gu"]))
+    zones, old_zones = seoul_zones(), seoul_zones(used=False)
+    inside = None
+    if dongs is not None:
+        from shapely.prepared import prep
+        seoul = prep(shapely.union_all([g for d, g in zip(dongs, geoms) if d["sido"] == "11"]).buffer(0.0005))
+        inside = lambda lo, la: seoul.contains(shapely.Point(lo, la))
+    if stops is None and os.environ.get("TOW_TEST_TRANSIT"):  # local check with a hand-made file {stops, stations}
+        with open(os.environ["TOW_TEST_TRANSIT"], encoding="utf-8") as f:
+            tt = json.load(f)
+        stops, stations = tt["stops"], tt["stations"]
+    cands, csum = tow_candidates(recs, zones, old_zones, stops or [], stations or [], inside)
+    cands.sort(key=lambda c: (-c["n"], c["kind"]))
+    cand = {k: [] for k in ("lon", "lat", "k", "n", "r", "tr", "re", "q", "g", "nm")}
+    for c in cands:
+        cand["lon"].append(round(c["lon"], 5)); cand["lat"].append(round(c["lat"], 5)); cand["k"].append(c["kind"])
+        cand["n"].append(c["n"]); cand["r"].append(c["r"]); cand["tr"].append(c["tr"]); cand["re"].append(c["re"])
+        cand["q"].append((1 if c["q20"] else 0) | (2 if c["q30"] else 0)); cand["g"].append(gi.get(recs[c["rec"]]["gu"])); cand["nm"].append(c["name"])
     out = {"meta": {"start": start.isoformat(), "end": recs[-1]["d"], "n": len(recs), "cell": TOW_CELL,
-                    "cand": {"r": CAND_R, "spacing": CAND_SPACING, "min": CAND_MIN, "max": CAND_MAX, "min_cell": CAND_MIN_CELL,
-                             "recent": CAND_RECENT, "zones": len(zones), "zone_m": CAND_ZONE_M,
-                             "by_zone": by_zone},
+                    "cand": {"r": CAND_R, "spacing": CAND_SPACING, "min": CAND_MIN, "strong": CAND_STRONG, "min_cell": CAND_MIN_CELL,
+                             "recent": CAND_RECENT, "zones": len(zones), "old_zones": len(old_zones), "zone_m": CAND_ZONE_M, **csum},
                     "status": ["견인", "운영사 수거·이동", "처리시간 경과", "기기 미발견", "미처리"],
                     "by": ["없음", "운영사", "견인업체", "구청"]},
-           "gu": gu, "co": co, "cells": cells, "cand": cand, "zones": [[round(z[0], 5), round(z[1], 5), z[3]] for z in zones], "cols": cols}
+           "gu": gu, "co": co, "cells": cells, "cand": cand, "zones": [[round(z[0], 5), round(z[1], 5), z[3]] for z in zones],
+           "old_zones": [[round(z[0], 5), round(z[1], 5), z[3]] for z in old_zones], "cols": cols}
     if dongs is not None:
         parts = defaultdict(list)
         for d, g in zip(dongs, geoms):
@@ -1014,8 +1088,8 @@ def write_seoul_tow(dongs=None, geoms=None):
     with open(os.path.join(OUT, "seoul_tow.json"), "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
     print(f"서울 견인: {len(recs)} 신고 {start} – {recs[-1]['d']}, {len(cells)} cells, "
-          f"{len(out.get('bounds', {}).get('features', []))} 구 outlines; 주차구역 후보 {len(cands)} "
-          f"({by_zone} 견인 points within {CAND_ZONE_M} m of {len(zones)} zones left out)", flush=True)
+          f"{len(out.get('bounds', {}).get('features', []))} 구 outlines; 주차구역 후보 {csum['n20']} (20/km²) / {csum['n30']} (30/km²); "
+          f"{csum}", flush=True)
 
 
 def main():
@@ -1325,7 +1399,7 @@ def main():
     write_beam(dongs, geoms)
     write_bounds(dongs, geoms)
     write_pm_supply(dongs, pop, tree)
-    write_seoul_tow(dongs, geoms)
+    write_seoul_tow(dongs, geoms, list(zip(s_lon.tolist(), s_lat.tolist())), stations)
     for name in ("stats.json", "dongs.geojson", "stops.json", "stations.json", "pmgrid.png", "beam.geojson", "bounds.geojson", "bike.geojson"):
         print(f"  {name}: {os.path.getsize(os.path.join(OUT, name)) / 1e6:.1f} MB", flush=True)
 
